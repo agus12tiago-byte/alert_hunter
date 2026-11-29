@@ -1,9 +1,16 @@
 from datetime import datetime
+import json
+import os
+from pathlib import Path
+from urllib import error, request
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
 from backtest_v17 import calculate_rsi, normalize_index, price_to_eur
+
+STATE_FILE = Path(__file__).resolve().parent / "alert_state.json"
 
 MY_POSITIONS = {
     "RHM.DE": {
@@ -260,6 +267,84 @@ def evaluate_ticker(ticker: str, pos: dict, df: pd.DataFrame, fx_rate: float, be
     return res
 
 
+def load_alert_state() -> dict:
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_alert_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        print(f"\n[Estado] No se pudo guardar {STATE_FILE.name}: {exc}")
+
+
+def filter_new_alerts(triggered_items: list[dict], state: dict) -> tuple[list[dict], dict]:
+    """Filtra alertas ya enviadas para la misma fecha de cierre y devuelve el estado actualizado."""
+    updated_state = dict(state)
+    new_items = []
+
+    for info in triggered_items:
+        ticker = info["ticker"]
+        bar_date = info["date"]
+        alerts_list = sorted(info["recovery_alerts"] + info["critical_alerts"])
+        signature = f"{bar_date}|" + "||".join(alerts_list)
+
+        if updated_state.get(ticker) != signature:
+            new_items.append(info)
+            updated_state[ticker] = signature
+
+    return new_items, updated_state
+
+
+def format_telegram_message(triggered_items: list[dict]) -> str:
+    lines = [f"ALERT HUNTER - {datetime.now().strftime('%Y-%m-%d %H:%M')}"]
+    for info in triggered_items:
+        ccy = info["currency"]
+        vol_str = f"{info['vol_ratio']:.2f}x" if pd.notna(info["vol_ratio"]) else "N/D"
+        lines.append(
+            f"\n[{info['ticker']}] Cierre {info['date']}: {info['close_local']:.2f} {ccy} "
+            f"({info['close_eur']:.2f} EUR) | P&L PME: {info['pnl_pct']:+.1f}% | "
+            f"RSI: {info['rsi']:.1f} | Vol: {vol_str}"
+        )
+        lines.append(f"Indice ({info['bench']['symbol']}): {info['bench']['regime']}")
+        for r in info["recovery_alerts"]:
+            lines.append(f"RECUPERACION TECNICA: {r}")
+        for c in info["critical_alerts"]:
+            lines.append(f"LIMITE CRITICO: {c}")
+        lines.append("Sugerencia: " + " ".join(info["suggestions"]))
+    return "\n".join(lines)
+
+
+def send_telegram_alert(text: str) -> bool:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("\n[Telegram] Omitido: define TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en el entorno.")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=15) as resp:
+            ok = 200 <= resp.status < 300
+            print(f"\n[Telegram] Enviado (HTTP {resp.status})." if ok else f"\n[Telegram] Respuesta HTTP {resp.status}.")
+            return ok
+    except error.URLError as exc:
+        print(f"\n[Telegram] Error de red al enviar alerta: {exc}")
+        return False
+
+
 def print_report(info: dict) -> None:
     ccy = info["currency"]
     b = info["bench"]
@@ -304,6 +389,8 @@ def check_portfolio_alerts() -> None:
     print(f"EUR/USD de referencia: {fx_rate:.4f}")
 
     bench_cache: dict[str, dict] = {}
+    triggered_items: list[dict] = []
+
     for ticker, pos in MY_POSITIONS.items():
         try:
             raw = download_clean(
@@ -312,8 +399,25 @@ def check_portfolio_alerts() -> None:
             df = prepare_enriched_indicators(raw)
             info = evaluate_ticker(ticker, pos, df, fx_rate, bench_cache)
             print_report(info)
+            if info["recovery_alerts"] or info["critical_alerts"]:
+                triggered_items.append(info)
         except Exception as exc:
             print(f"\n[{ticker}] Error al evaluar: {exc}")
+
+    if not triggered_items:
+        print("\n[Telegram] No se envia mensaje: sin alertas de RECUPERACION TECNICA ni LIMITE CRITICO.")
+        return
+
+    state = load_alert_state()
+    new_items, updated_state = filter_new_alerts(triggered_items, state)
+
+    if not new_items:
+        print("\n[Telegram] No se envia mensaje: alertas ya notificadas para esta fecha de cierre.")
+        return
+
+    msg = format_telegram_message(new_items)
+    if send_telegram_alert(msg):
+        save_alert_state(updated_state)
 
 
 if __name__ == "__main__":
