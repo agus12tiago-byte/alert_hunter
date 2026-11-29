@@ -1,3 +1,4 @@
+import csv
 from datetime import datetime
 import json
 import os
@@ -10,7 +11,40 @@ import yfinance as yf
 
 from backtest_v17 import calculate_rsi, normalize_index, price_to_eur
 
-STATE_FILE = Path(__file__).resolve().parent / "alert_state.json"
+BASE_DIR = Path(__file__).resolve().parent
+STATE_FILE = BASE_DIR / "alert_state.json"
+HISTORY_CSV = BASE_DIR / "alerts_history.csv"
+
+CSV_COLUMNS = [
+    "checked_at",
+    "close_date",
+    "ticker",
+    "currency",
+    "fx_eur_usd",
+    "close_local",
+    "close_eur",
+    "pme_local",
+    "pme_eur",
+    "pnl_pct",
+    "crit_pct",
+    "dist_crit_pct",
+    "rsi_14",
+    "chg_1d_pct",
+    "chg_5d_pct",
+    "dd_252_pct",
+    "dist_sma50_pct",
+    "dist_sma200_pct",
+    "vol_ratio_20",
+    "benchmark",
+    "benchmark_regime",
+    "forward_pe",
+    "rev_growth_pct",
+    "op_margin_pct",
+    "status",
+    "recovery_alerts",
+    "critical_alerts",
+    "suggestions",
+]
 
 MY_POSITIONS = {
     "RHM.DE": {
@@ -49,6 +83,12 @@ def to_float(val) -> float:
         return out if np.isfinite(out) else float("nan")
     except (TypeError, ValueError):
         return float("nan")
+
+
+def fmt_num(val: float, decimals: int = 2) -> str:
+    if pd.isna(val) or not np.isfinite(val):
+        return ""
+    return f"{val:.{decimals}f}"
 
 
 def download_clean(symbol: str, period: str, required_cols: list[str]) -> pd.DataFrame:
@@ -267,6 +307,65 @@ def evaluate_ticker(ticker: str, pos: dict, df: pd.DataFrame, fx_rate: float, be
     return res
 
 
+def append_history_csv(results: list[dict], checked_at: str, fx_rate: float) -> None:
+    if not results:
+        return
+    file_exists = HISTORY_CSV.exists() and HISTORY_CSV.stat().st_size > 0
+    try:
+        with HISTORY_CSV.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+            if not file_exists:
+                writer.writeheader()
+
+            for info in results:
+                has_rec = bool(info["recovery_alerts"])
+                has_crit = bool(info["critical_alerts"])
+                if has_rec and has_crit:
+                    status = "RECUPERACION_Y_LIMITE_CRITICO"
+                elif has_crit:
+                    status = "LIMITE_CRITICO"
+                elif has_rec:
+                    status = "RECUPERACION_TECNICA"
+                else:
+                    status = "ESPERA_ACTIVA"
+
+                writer.writerow(
+                    {
+                        "checked_at": checked_at,
+                        "close_date": info["date"],
+                        "ticker": info["ticker"],
+                        "currency": info["currency"],
+                        "fx_eur_usd": fmt_num(fx_rate, 4),
+                        "close_local": fmt_num(info["close_local"], 2),
+                        "close_eur": fmt_num(info["close_eur"], 2),
+                        "pme_local": fmt_num(info["pme_local"], 2),
+                        "pme_eur": fmt_num(info["pme_eur"], 2),
+                        "pnl_pct": fmt_num(info["pnl_pct"], 2),
+                        "crit_pct": fmt_num(info["crit_pct"], 2),
+                        "dist_crit_pct": fmt_num(info["dist_crit"], 2),
+                        "rsi_14": fmt_num(info["rsi"], 2),
+                        "chg_1d_pct": fmt_num(info["chg_1d"], 2),
+                        "chg_5d_pct": fmt_num(info["chg_5d"], 2),
+                        "dd_252_pct": fmt_num(info["dd252"], 2),
+                        "dist_sma50_pct": fmt_num(info["dist_sma50"], 2),
+                        "dist_sma200_pct": fmt_num(info["dist_sma200"], 2),
+                        "vol_ratio_20": fmt_num(info["vol_ratio"], 2),
+                        "benchmark": info["bench"]["symbol"],
+                        "benchmark_regime": info["bench"]["regime"],
+                        "forward_pe": fmt_num(info["fund"]["forward_pe"], 2),
+                        "rev_growth_pct": fmt_num(info["fund"]["rev_growth_pct"], 2),
+                        "op_margin_pct": fmt_num(info["fund"]["op_margin_pct"], 2),
+                        "status": status,
+                        "recovery_alerts": " | ".join(info["recovery_alerts"]),
+                        "critical_alerts": " | ".join(info["critical_alerts"]),
+                        "suggestions": " | ".join(info["suggestions"]),
+                    }
+                )
+        print(f"\n[Historial] Guardadas {len(results)} filas en {HISTORY_CSV.name}.")
+    except Exception as exc:
+        print(f"\n[Historial] Error al escribir {HISTORY_CSV.name}: {exc}")
+
+
 def load_alert_state() -> dict:
     if not STATE_FILE.exists():
         return {}
@@ -284,7 +383,6 @@ def save_alert_state(state: dict) -> None:
 
 
 def filter_new_alerts(triggered_items: list[dict], state: dict) -> tuple[list[dict], dict]:
-    """Filtra alertas ya enviadas para la misma fecha de cierre y devuelve el estado actualizado."""
     updated_state = dict(state)
     new_items = []
 
@@ -383,12 +481,14 @@ def print_report(info: dict) -> None:
 
 
 def check_portfolio_alerts() -> None:
-    print(f"=== ALERT HUNTER (MODO ESPERA Y RECUPERACION) - {datetime.now().strftime('%Y-%m-%d %H:%M')} ===")
+    checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"=== ALERT HUNTER (MODO ESPERA Y RECUPERACION) - {checked_at} ===")
     fx_df = download_clean("EURUSD=X", period="10d", required_cols=["Close"])
     fx_rate = to_float(fx_df["Close"].iloc[-1])
     print(f"EUR/USD de referencia: {fx_rate:.4f}")
 
     bench_cache: dict[str, dict] = {}
+    evaluated_results: list[dict] = []
     triggered_items: list[dict] = []
 
     for ticker, pos in MY_POSITIONS.items():
@@ -399,10 +499,13 @@ def check_portfolio_alerts() -> None:
             df = prepare_enriched_indicators(raw)
             info = evaluate_ticker(ticker, pos, df, fx_rate, bench_cache)
             print_report(info)
+            evaluated_results.append(info)
             if info["recovery_alerts"] or info["critical_alerts"]:
                 triggered_items.append(info)
         except Exception as exc:
             print(f"\n[{ticker}] Error al evaluar: {exc}")
+
+    append_history_csv(evaluated_results, checked_at, fx_rate)
 
     if not triggered_items:
         print("\n[Telegram] No se envia mensaje: sin alertas de RECUPERACION TECNICA ni LIMITE CRITICO.")
