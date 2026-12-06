@@ -33,10 +33,10 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 # pme = precio medio de entrada en la moneda del activo. Pon None si NO tienes posicion.
 WATCHLIST = {
     "RHM.DE":  {"name": "Rheinmetall", "kind": "equity", "ccy": "EUR", "pme": 1070.0, "critical_dd_vs_pme_pct": -30.0},
-    "RDDT":    {"name": "Reddit",      "kind": "equity", "ccy": "USD", "pme": 95.0,   "critical_dd_vs_pme_pct": -22.0},
-    "NFLX":    {"name": "Netflix",     "kind": "equity", "ccy": "USD", "pme": 70.0,   "critical_dd_vs_pme_pct": -25.0},
-    "ETH-EUR": {"name": "Ethereum",    "kind": "crypto", "ccy": "EUR", "pme": None,   "critical_dd_vs_pme_pct": None},
-    "BTC-EUR": {"name": "Bitcoin",     "kind": "crypto", "ccy": "EUR", "pme": None,   "critical_dd_vs_pme_pct": None},
+    "RDDT":    {"name": "Reddit",      "kind": "equity", "ccy": "USD", "pme": 127.61, "critical_dd_vs_pme_pct": -22.0},
+    "NFLX":    {"name": "Netflix",     "kind": "equity", "ccy": "USD", "pme": 71.87,  "critical_dd_vs_pme_pct": -25.0},
+    "ETH-EUR": {"name": "Ethereum",    "kind": "crypto", "ccy": "EUR", "pme": 1407.0, "critical_dd_vs_pme_pct": -35.0},
+    "BTC-EUR": {"name": "Bitcoin",     "kind": "crypto", "ccy": "EUR", "pme": 54203.0,"critical_dd_vs_pme_pct": -30.0},
 }
 
 # Las 2 estrategias con mejor rentabilidad en tu backtest v1.9 (parametros base 2 ATR / 2R).
