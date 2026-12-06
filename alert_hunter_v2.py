@@ -5,8 +5,7 @@ mas rentables del backtest v1.9 (F_RUPTURA_55 y G_RSI2_TENDENCIA), con filtro de
 regimen y contexto historico PROPIO de cada activo (mini-backtest con las mismas reglas).
 
 Uso:  py alert_hunter_v2.py
-Opcional: variables de entorno TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID para recibir avisos
-(solo se envian cuando el estado de un activo CAMBIA).
+Opcional: variables de entorno TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID para recibir avisos.
 Dependencias: pip install yfinance pandas numpy
 """
 import csv
@@ -86,6 +85,7 @@ class AlertConfig:
     fav_expectancy: float = 0.10
     fav_profit_factor: float = 1.2
     min_vol_ratio_recovery: float = 0.80
+    notify_on_first_run: bool = True
     download_retries: int = 3
     state_file: Path = Path("alert_state.json")
     log_file: Path = Path("alerts_log.csv")
@@ -334,7 +334,7 @@ def rate_history(all_s: dict, rec_s: dict, cfg: AlertConfig) -> str:
     pf = 99.0 if all_s["pf"] == np.inf else (0.0 if pd.isna(all_s["pf"]) else all_s["pf"])
     if all_s["exp"] >= cfg.fav_expectancy and pf >= cfg.fav_profit_factor:
         if rec_s["n"] >= 8 and rec_s["exp"] < 0:
-            return "NEUTRO"  # buen historico pero ultimos años en negativo
+            return "NEUTRO"
         return "FAVORABLE"
     if all_s["exp"] > 0:
         return "NEUTRO"
@@ -373,6 +373,27 @@ def trade_plan(close: float, atr: float, kind: str, rules: dict, ticker: str, fx
         "risk_eur": cfg.equity_eur * cfg.risk_per_trade,
         "max_days": rules.get("max_holding_days", 42),
     }
+
+
+def overall_state(res: dict) -> tuple[str, str]:
+    """Devuelve (estado, accion_recomendada)."""
+    pos = res["position"]
+    if pos and pos["critical"]:
+        return "CRITICO", "VENTA (REVISAR / REDUCIR)"
+    ratings = [(n, s["rating"]) for n, s in res["strategies"].items() if s["fired"]]
+    if any(r == "FAVORABLE" for _, r in ratings):
+        return "COMPRA", "COMPRA"
+    if any(r == "NEUTRO" for _, r in ratings):
+        return "COMPRA CON CAUTELA", "COMPRA (CAUTELA)"
+    if pos and pos["recovery"]:
+        return "RECUPERACION", "MANTENER"
+    if any(r == "POCOS DATOS" for _, r in ratings):
+        return "SEÑAL SIN DATOS", "ESPERAR"
+    if any(r == "DESFAVORABLE" for _, r in ratings):
+        return "SEÑAL SIN RESPALDO", "ESPERAR"
+    if any(s["blocked"] for s in res["strategies"].values()):
+        return "BLOQUEADA POR REGIMEN", "ESPERAR"
+    return "ESPERAR", "ESPERAR"
 
 
 def evaluate(ticker, meta, df, regime_series, regime_name, fx, cfg: AlertConfig) -> dict:
@@ -461,28 +482,8 @@ def evaluate(ticker, meta, df, regime_series, regime_name, fx, cfg: AlertConfig)
             "vol_ratio": vol_ratio,
         }
 
-    res["state"] = overall_state(res)
+    res["state"], res["action"] = overall_state(res)
     return res
-
-
-def overall_state(res: dict) -> str:
-    pos = res["position"]
-    if pos and pos["critical"]:
-        return "CRITICO"
-    ratings = [(n, s["rating"]) for n, s in res["strategies"].items() if s["fired"]]
-    if any(r == "FAVORABLE" for _, r in ratings):
-        return "COMPRA"
-    if any(r == "NEUTRO" for _, r in ratings):
-        return "COMPRA CON CAUTELA"
-    if pos and pos["recovery"]:
-        return "RECUPERACION"
-    if any(r == "POCOS DATOS" for _, r in ratings):
-        return "SEÑAL SIN DATOS"
-    if any(r == "DESFAVORABLE" for _, r in ratings):
-        return "SEÑAL SIN RESPALDO"
-    if any(s["blocked"] for s in res["strategies"].values()):
-        return "BLOQUEADA POR REGIMEN"
-    return "ESPERAR"
 
 
 # =============================================================================
@@ -549,15 +550,19 @@ def print_asset(res: dict, cfg: AlertConfig) -> None:
             print("  -> LIMITE CRITICO SUPERADO")
         if any(s["fired"] for s in res["strategies"].values()):
             print("  Nota: ya tienes posicion; las señales del bot son para ENTRADAS nuevas, no para promediar a ciegas.")
+    print(f"  ACCION RECOMENDADA: {res['action']}")
     print(f"  ESTADO: {res['state']} - {STATE_HELP[res['state']]}")
 
 
 def print_summary(results: list[dict]) -> None:
-    print("\n" + "=" * 92)
+    print("\n" + "=" * 108)
     print("RESUMEN")
-    print("=" * 92)
-    print(f"{'Activo':<9}{'Cierre':>12}{'Regimen':>10}{'F_RUPTURA':>14}{'G_RSI2':>14}{'P&L vs PME':>12}  Estado")
-    print("-" * 92)
+    print("=" * 108)
+    print(
+        f"{'Activo':<9}{'Cierre':>12}{'Regimen':>10}{'F_RUPTURA':>14}{'G_RSI2':>14}"
+        f"{'P&L vs PME':>12}{'Accion':>22}  Estado"
+    )
+    print("-" * 108)
     for r in results:
         def cell(n):
             s = r["strategies"].get(n)
@@ -567,12 +572,12 @@ def print_summary(results: list[dict]) -> None:
         pnl = fmt(r["position"]["pnl"], 1, True, "%") if r["position"] else "sin pos."
         print(
             f"{r['ticker']:<9}{r['close']:>9.2f} {r['meta']['ccy']:<2}{('ON' if r['regime_ok'] else 'OFF'):>9}"
-            f"{cell('F_RUPTURA_55'):>14}{cell('G_RSI2_TENDENCIA'):>14}{pnl:>12}  {r['state']}"
+            f"{cell('F_RUPTURA_55'):>14}{cell('G_RSI2_TENDENCIA'):>14}{pnl:>12}{r['action']:>22}  {r['state']}"
         )
 
 
 # =============================================================================
-# AVISOS (solo cuando cambia el estado)
+# AVISOS (solo cuando cambia el estado o en la primera ejecucion si aplica)
 # =============================================================================
 def load_state(cfg: AlertConfig) -> dict:
     try:
@@ -623,21 +628,24 @@ def send_telegram(text: str) -> None:
 
 def notify_changes(results: list[dict], cfg: AlertConfig) -> None:
     old = load_state(cfg)
+    is_first_run = len(old) == 0
     new: dict[str, str] = {}
     msgs: list[str] = []
 
     for r in results:
         active_strats = ",".join(sorted(n for n, s in r["strategies"].items() if s["fired"]))
-        # Comparamos el estado real (y estrategias disparadas), no la fecha de vela,
-        # para evitar avisos repetidos diarios si el estado no cambia.
-        current_key = f"{r['state']}[{active_strats}]" if r["state"] != "ESPERAR" else "ESPERAR"
+        current_key = f"{r['state']}|{r['action']}[{active_strats}]" if r["state"] != "ESPERAR" else "ESPERAR"
         new[r["ticker"]] = current_key
 
         prev_key = old.get(r["ticker"])
-        if prev_key is not None and current_key != prev_key and r["state"] != "ESPERAR":
+        should_notify = (
+            r["state"] != "ESPERAR"
+            and ((prev_key is not None and current_key != prev_key) or (prev_key is None and is_first_run and cfg.notify_on_first_run))
+        )
+        if should_notify:
             extra = f" ({active_strats})" if active_strats else ""
             msgs.append(
-                f"{r['ticker']}: {r['state']}{extra} | cierre {r['date']} @ {r['close']:.2f} {r['meta']['ccy']}"
+                f"{r['ticker']} [{r['action']}]: {r['state']}{extra} | cierre {r['date']} @ {r['close']:.2f} {r['meta']['ccy']}"
             )
 
     cfg.state_file.write_text(json.dumps(new, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -646,7 +654,7 @@ def notify_changes(results: list[dict], cfg: AlertConfig) -> None:
     with cfg.log_file.open("a", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         if new_file:
-            w.writerow(["run_utc", "ticker", "bar_date", "close", "state"])
+            w.writerow(["run_utc", "ticker", "bar_date", "close", "state", "action"])
         for r in results:
             w.writerow([
                 datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
@@ -654,10 +662,11 @@ def notify_changes(results: list[dict], cfg: AlertConfig) -> None:
                 r["date"],
                 round(r["close"], 4),
                 r["state"],
+                r["action"],
             ])
 
     if msgs:
-        print("\nAVISOS NUEVOS desde la ultima ejecucion:")
+        print("\nAVISOS NUEVOS:")
         for m in msgs:
             print("  *", m)
         send_telegram("ALERT HUNTER\n" + "\n".join(msgs))
@@ -683,15 +692,18 @@ def run(cfg: AlertConfig = AlertConfig()) -> None:
     print(f"EUR/USD: {fmt(fx, 4)}")
     equity_regime = build_regime(spy, cfg.regime_sma)
 
-    # Cache local de descargas en esta ejecucion para evitar descargar BTC-EUR dos veces
     raw_cache: dict[str, pd.DataFrame] = {}
-    if cfg.crypto_regime_ticker not in WATCHLIST:
-        try:
-            raw_cache[cfg.crypto_regime_ticker] = download_clean(
-                cfg.crypto_regime_ticker, cfg.history_period, kind="crypto", retries=cfg.download_retries
-            )
-        except Exception as e:
-            print(f"AVISO descargando regimen cripto ({cfg.crypto_regime_ticker}): {e}")
+    crypto_regime_series: pd.Series | None = None
+    try:
+        crypto_kind = WATCHLIST.get(cfg.crypto_regime_ticker, {}).get("kind", "crypto")
+        cr_df = download_clean(
+            cfg.crypto_regime_ticker, cfg.history_period, kind=crypto_kind, retries=cfg.download_retries
+        )
+        raw_cache[cfg.crypto_regime_ticker] = cr_df
+        if len(cr_df) >= 200:
+            crypto_regime_series = build_regime(cr_df["Close"], cfg.regime_sma)
+    except Exception as e:
+        print(f"AVISO descargando regimen cripto ({cfg.crypto_regime_ticker}): {e}")
 
     results, errors = [], []
     for ticker, meta in WATCHLIST.items():
@@ -706,11 +718,9 @@ def run(cfg: AlertConfig = AlertConfig()) -> None:
             df = prepare_indicators(raw)
 
             if meta["kind"] == "crypto":
-                cr_raw = raw_cache.get(cfg.crypto_regime_ticker)
-                if cr_raw is None or cr_raw.empty:
+                if crypto_regime_series is None:
                     raise ValueError(f"sin datos para regimen cripto {cfg.crypto_regime_ticker}")
-                reg = build_regime(cr_raw["Close"], cfg.regime_sma)
-                rname = cfg.crypto_regime_ticker
+                reg, rname = crypto_regime_series, cfg.crypto_regime_ticker
             else:
                 reg, rname = equity_regime, cfg.regime_ticker
 
