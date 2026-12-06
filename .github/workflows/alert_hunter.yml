@@ -2,7 +2,6 @@ name: Alert Hunter 2.0
 
 on:
   schedule:
-    # Lunes a viernes a las 22:30 UTC (tras cierre EU y US)
     - cron: "30 22 * * 1-5"
   workflow_dispatch:
 
